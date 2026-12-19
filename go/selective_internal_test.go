@@ -28,7 +28,7 @@ func TestSelectiveServerSendsOnlyChosenSubtree(t *testing.T) {
 	})
 	parts, _ := parseSyncPath("chosen")
 	c := newConn(1, "test", s, 0, ProtoVersion, "")
-	c.path, c.pathParts = "chosen", parts
+	c.path, c.selectionKey, c.selection = "chosen", "chosen", compilePaths([][]any{parts})
 	transport := &selectedCapture{}
 	c.transport = transport
 	c.Push()
@@ -36,18 +36,22 @@ func TestSelectiveServerSendsOnlyChosenSubtree(t *testing.T) {
 		t.Fatalf("wrong initial selection: %+v", transport.updates)
 	}
 	firstRoot := transport.updates[0].Root
-	s.data.mut.Lock()
-	s.data.bytes = []byte(`{"chosen":{"value":1},"ignored":"changed"}`)
-	s.data.version++
-	s.data.mut.Unlock()
+	s.Data = func() (json.RawMessage, error) {
+		return json.RawMessage(`{"chosen":{"value":1},"ignored":"changed"}`), nil
+	}
+	if _, err := s.refresh(); err != nil {
+		t.Fatal(err)
+	}
 	c.Push()
 	if len(transport.updates) != 2 || string(transport.updates[1].Ops) != "[]" || transport.updates[1].Base != firstRoot {
 		t.Fatalf("unrelated change did not produce a no-op: %+v", transport.updates)
 	}
-	s.data.mut.Lock()
-	s.data.bytes = []byte(`{"chosen":{"value":2},"ignored":"changed"}`)
-	s.data.version++
-	s.data.mut.Unlock()
+	s.Data = func() (json.RawMessage, error) {
+		return json.RawMessage(`{"chosen":{"value":2},"ignored":"changed"}`), nil
+	}
+	if _, err := s.refresh(); err != nil {
+		t.Fatal(err)
+	}
 	c.Push()
 	if len(transport.updates) != 3 || string(transport.updates[2].Body) != `{"value":2}` {
 		t.Fatalf("changed selection was not sent: %+v", transport.updates)
@@ -78,7 +82,7 @@ func TestSelectivePathAndProjection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := selectSyncBody([]byte(tc.body), parts)
+		got, err := compilePaths([][]any{parts}).body(&mnode{raw: []byte(tc.body)}, true)
 		if err != nil || string(got) != tc.want {
 			t.Fatalf("%s: %s, %v; want %s", tc.path, got, err, tc.want)
 		}
@@ -102,7 +106,7 @@ func TestMultiPathProjection(t *testing.T) {
 		t.Fatalf("duplicate path was retained: %v", paths)
 	}
 	body := []byte(`{"machines":{"local":{"name":"laptop"},"remote":{"name":"skip"}},"settings":{"theme":"dark","secret":"skip"},"items":[{"id":0},{"id":1},{"id":2}],"ignored":"skip"}`)
-	selected, err := projectSyncBody(body, parts)
+	selected, err := compilePaths(parts).body(&mnode{raw: body}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,16 +118,16 @@ func TestMultiPathProjection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	selected, err = projectSyncBody(body, parts)
+	selected, err = compilePaths(parts).body(&mnode{raw: body}, false)
 	if err != nil || string(selected) != `{"machines":{"local":{"name":"laptop"}}}` {
 		t.Fatalf("overlap = %s, %v", selected, err)
 	}
 	_, parts, _ = parseSyncPaths([]string{"missing", "alsoMissing"})
-	selected, err = projectSyncBody(body, parts)
+	selected, err = compilePaths(parts).body(&mnode{raw: body}, false)
 	if err != nil || string(selected) != `{}` {
 		t.Fatalf("missing paths = %s, %v", selected, err)
 	}
-	selected, err = projectSyncBody([]byte(`null`), parts)
+	selected, err = compilePaths(parts).body(nil, false)
 	if err != nil || string(selected) != `null` {
 		t.Fatalf("cleared source = %s, %v", selected, err)
 	}
@@ -136,17 +140,19 @@ func TestMultiPathServerSendsOnlySelectedBranches(t *testing.T) {
 	s := New(func() (json.RawMessage, error) { return json.RawMessage(`{"a":{"x":1},"b":2,"ignored":"skip"}`), nil })
 	paths, parts, _ := parseSyncPaths([]string{"b", "a.x"})
 	c := newConn(2, "test", s, 0, ProtoVersion, "")
-	c.paths, c.pathSets = paths, parts
+	c.setPaths(paths, parts, false)
 	transport := &selectedCapture{}
 	c.transport = transport
 	c.Push()
 	if len(transport.updates) != 1 || string(transport.updates[0].Body) != `{"a":{"x":1},"b":2}` || len(transport.updates[0].Paths) != 2 {
 		t.Fatalf("wrong multi-path snapshot: %+v", transport.updates)
 	}
-	s.data.mut.Lock()
-	s.data.bytes = []byte(`{"a":{"x":1},"b":2,"ignored":"changed"}`)
-	s.data.version++
-	s.data.mut.Unlock()
+	s.Data = func() (json.RawMessage, error) {
+		return json.RawMessage(`{"a":{"x":1},"b":2,"ignored":"changed"}`), nil
+	}
+	if _, err := s.refresh(); err != nil {
+		t.Fatal(err)
+	}
 	c.Push()
 	if len(transport.updates) != 2 || string(transport.updates[1].Ops) != "[]" {
 		t.Fatalf("unrelated change resent projection: %+v", transport.updates)
@@ -166,6 +172,9 @@ func TestMultiPathClientSnapshots(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Paths = []string{"b", "a.x"}
+	if err := c.preparePaths(); err != nil {
+		t.Fatal(err)
+	}
 	if err := c.applyUpdate(&Update{ID: "state", Version: 1, Paths: []string{"a.x", "b"}, Root: "first", Body: json.RawMessage(`{"a":{"x":1},"b":2}`)}); err != nil {
 		t.Fatal(err)
 	}
@@ -288,7 +297,7 @@ func TestSelectiveClientRetainsLessHeap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	projected, err := projectSyncBody(body, parts)
+	projected, err := compilePaths(parts).body(&mnode{raw: body}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,6 +308,9 @@ func TestSelectiveClientRetainsLessHeap(t *testing.T) {
 	}{}
 	multi, _ := NewClient("http://example", multiValue)
 	multi.Paths = paths
+	if err := multi.preparePaths(); err != nil {
+		t.Fatal(err)
+	}
 	if err := multi.applyUpdate(&Update{ID: "state", Version: 1, Paths: paths, Root: "multi", Body: projected}); err != nil {
 		t.Fatal(err)
 	}

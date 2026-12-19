@@ -109,8 +109,9 @@ type State struct {
 		// to, so N clients sharing a base cost one diff rather than N. It is
 		// discarded whenever refresh publishes a new tree, which happens under
 		// data.mut's write lock while readers are excluded.
-		patchMut   sync.Mutex
-		patchCache map[string]json.RawMessage
+		patchMut    sync.Mutex
+		patchCache  map[string]json.RawMessage
+		projections projectionCache
 	}
 	//caches holds every bound container, so VerifyIncremental can force an
 	//uncached encoding to compare against.
@@ -284,7 +285,11 @@ func (s *State) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		var pathErr *invalidPathError
 		if errors.As(err, &pathErr) {
-			http.Error(w, pathErr.Error(), http.StatusBadRequest)
+			status := http.StatusBadRequest
+			if pathErr.err == errSelectiveURL {
+				status = http.StatusRequestURITooLong
+			}
+			http.Error(w, pathErr.Error(), status)
 			return
 		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -339,6 +344,9 @@ func (state *State) Handle(w http.ResponseWriter, r *http.Request) (Conn, error)
 		proto = min(p, ProtoVersion)
 	}
 	path := query.Get("path")
+	if (path != "" || query.Has("paths")) && len(r.URL.RequestURI()) > maxSelectiveURL {
+		return nil, &invalidPathError{errSelectiveURL}
+	}
 	var pathParts []any
 	var paths []string
 	var pathSets [][]any
@@ -346,14 +354,10 @@ func (state *State) Handle(w http.ResponseWriter, r *http.Request) (Conn, error)
 		if path != "" || proto < 3 {
 			return nil, &invalidPathError{fmt.Errorf("velox: multiple paths require protocol v3 and no single path")}
 		}
-		var requested []string
-		if err := json.Unmarshal([]byte(query.Get("paths")), &requested); err != nil {
+		requested, err := decodeSyncPaths(query.Get("paths"))
+		if err != nil {
 			return nil, &invalidPathError{fmt.Errorf("velox: invalid paths: %w", err)}
 		}
-		if requested == nil {
-			return nil, &invalidPathError{fmt.Errorf("velox: paths must be a JSON array")}
-		}
-		var err error
 		paths, pathSets, err = parseSyncPaths(requested)
 		if err != nil {
 			return nil, &invalidPathError{err}
@@ -371,8 +375,13 @@ func (state *State) Handle(w http.ResponseWriter, r *http.Request) (Conn, error)
 	}
 	//set initial connection state
 	conn := newConn(atomic.AddInt64(&connectionID, 1), r.RemoteAddr, state, version, proto, baseHash)
-	conn.path, conn.pathParts = path, pathParts
-	conn.paths, conn.pathSets = paths, pathSets
+	if path != "" {
+		conn.path = path
+		conn.selectionKey = path
+		conn.selection = compilePaths([][]any{pathParts})
+	} else if len(paths) != 0 {
+		conn.setPaths(paths, pathSets, query.Get("pa") == "1")
+	}
 	//attempt connection over transport
 	//(negotiate websockets / start eventsource emitter)
 	//return when connected
@@ -731,6 +740,7 @@ func (s *State) deltaFor() []byte {
 func (s *State) discardPatchCache() {
 	s.data.patchMut.Lock()
 	s.data.patchCache = nil
+	s.data.projections = projectionCache{}
 	s.data.patchMut.Unlock()
 }
 

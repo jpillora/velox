@@ -72,8 +72,8 @@ func (n *mnode) kidByKey(key string) *mnode {
 }
 
 // appendJSON reconstructs the node's encoded form. Interior nodes store no
-// bytes, so this walks their children; it is only called to emit a whole
-// subtree as an operation value, which is bounded by the size of the patch.
+// bytes, so this walks their children; it emits a whole subtree
+// for an operation value or a selective snapshot.
 func (n *mnode) appendJSON(dst []byte) []byte {
 	switch n.kind {
 	case kindLeaf:

@@ -1,5 +1,12 @@
+const MAX_PATHS = 128;
+const MAX_TARGET = 7 * 1024;
+
 function parsePath(path) {
-  if (typeof path !== "string" || path.length > 1024) throw new Error("velox: invalid selective sync path");
+  // Count UTF-8 bytes just as the Go parser does, including quoted keys.
+  if (typeof path !== "string" || path.length > 1024 ||
+    encodeURIComponent(path).replace(/%../g, "x").length > 1024) {
+    throw new Error("velox: invalid selective sync path");
+  }
   if (path === "") return [];
   if (path[0] !== "$") path = (path[0] === "." || path[0] === "[" ? "$" : "$.") + path;
   if (path.length < 3) throw new Error("velox: invalid selective sync path");
@@ -38,7 +45,7 @@ function parsePath(path) {
 }
 
 function normalizePaths(paths) {
-  if (!Array.isArray(paths) || paths.length > 32) throw new Error("velox: invalid selective sync paths");
+  if (!Array.isArray(paths) || paths.length > MAX_PATHS) throw new Error("velox: invalid selective sync paths");
   // Go sorts UTF-8 strings by bytes, which is Unicode code point order.
   // JavaScript's default UTF-16 sort disagrees for supplementary characters.
   const ordered = paths.slice().sort((a, b) => {
@@ -67,4 +74,21 @@ function normalizePaths(paths) {
   return {paths: unique, parts};
 }
 
-module.exports = {parsePath, normalizePaths};
+// Preserve the exact strings (including bracket escapes) used for resume and
+// acknowledgements. Legacy servers understand only the flat array.
+function encodePaths(paths, budget) {
+  const flat = JSON.stringify(paths);
+  const size = encodeURIComponent(flat).length;
+  if (paths.length <= 32 && size <= budget) return flat;
+  const groups = Object.create(null);
+  for (const path of paths) {
+    const start = path.lastIndexOf(".") + 1;
+    const prefix = path.slice(0, start);
+    if (!groups[prefix]) groups[prefix] = [];
+    groups[prefix].push(path.slice(start));
+  }
+  const grouped = JSON.stringify(groups);
+  return encodeURIComponent(grouped).length < size ? grouped : flat;
+}
+
+module.exports = {parsePath, normalizePaths, encodePaths, MAX_PATHS, MAX_TARGET};

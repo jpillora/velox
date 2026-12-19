@@ -49,6 +49,11 @@ module.exports = class Connection {
     if (isSafeNonNegativeInteger(req.query.p) && Number(req.query.p) > 0) {
       this.proto = Math.min(Number(req.query.p), 3);
     }
+    if ((req.query.path || req.query.paths !== undefined) &&
+      Buffer.byteLength(req.originalUrl || req.url || "") > selective.MAX_TARGET) {
+      res.status(414).send("velox: selective sync URL too long");
+      return false;
+    }
     if (req.query.path !== undefined && req.query.path !== "") {
       try {
         if (this.proto < 3) throw new Error("selective sync requires protocol v3");
@@ -62,7 +67,8 @@ module.exports = class Connection {
     if (req.query.paths !== undefined) {
       try {
         if (this.proto < 3 || this.path) throw new Error("multiple paths require protocol v3 and no single path");
-        const selection = selective.normalizePaths(JSON.parse(req.query.paths));
+        const selection = selective.decodePaths(req.query.paths);
+        this.shortAck = req.query.pa === "1";
         this.paths = selection.paths;
         this.pathSets = selection.parts;
       } catch (err) {
@@ -226,14 +232,21 @@ module.exports = class Connection {
     try {
       const version = this.state.version;
       const many = this.paths.length > 0;
-      const body = many ? selective.projectMany(this.state.json, this.pathSets) :
-        selective.project(this.state.json, this.pathParts);
-      const root = selective.root(many ? "paths:" + JSON.stringify(this.paths) : this.path, body);
+      if (!this.selection) {
+        this.selection = {
+          key: many ? "paths:" + JSON.stringify(this.paths) : this.path,
+          tree: selective.compile(many ? this.pathSets : [this.pathParts]),
+          single: !many
+        };
+      }
+      const {body, root} = selective.projectionFor(this.state, this.selection);
       if (this.version === version && this.baseHash === root) return;
       const same = this.baseHash === root && body !== "null";
+      const ack = many && this.shortAck && this.writes > 0;
       const head = {id: this.writes === 0 ? this.state.id : undefined,
         version, proto: this.writes === 0 ? 3 : undefined,
-        path: this.path || undefined, paths: many ? this.paths : undefined,
+        path: this.path || undefined, paths: many && !ack ? this.paths : undefined,
+        pa: ack || undefined,
         root, base: same ? this.baseHash : undefined};
       const payload = same ? JSON.stringify({...head, ops: []}) :
         JSON.stringify({...head, body: null}).replace(/"body":null\}$/, () => `"body":${body}}`);

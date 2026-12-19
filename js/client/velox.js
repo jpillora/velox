@@ -29,6 +29,11 @@ if (!root) {
   throw "where am i...";
 }
 
+function targetLength(url) {
+  const target = new URL(url, "http://localhost");
+  return target.pathname.length + target.search.length;
+}
+
 function clearSyncedProperties(obj) {
   if (Array.isArray(obj)) obj.length = 0;
   // A null State is represented by an empty update on the Go wire. Keep
@@ -132,7 +137,7 @@ class Velox {
     //add query params
     u.query.p = PROTO;
     if (this.path) u.query.path = this.path;
-    if (this.paths.length) u.query.paths = JSON.stringify(this.paths);
+    this.pathsAcked = false;
     if (this.version) {
       u.query.v = this.version;
     }
@@ -151,8 +156,19 @@ class Velox {
     if (this.opts.password) {
       u.password = this.opts.password;
     }
-    //convert back to string
+    if (this.paths.length) {
+      u.query.pa = 1;
+      u.query.paths = "";
+      u.query.paths = selection.encodePaths(this.paths, selection.MAX_TARGET - targetLength(u.toString()));
+    }
     url = u.toString();
+    if ((this.path || this.paths.length) && targetLength(url) > selection.MAX_TARGET) {
+      const err = new Error("velox: selective sync request path and query exceed " + selection.MAX_TARGET + " bytes");
+      this.disconnect();
+      if (!this.version) throw err;
+      this.onerror(err);
+      return;
+    }
     //connect!
     if (this.ws) {
       this.conn = new root.WebSocket(url);
@@ -243,13 +259,16 @@ class Velox {
       this.pingin();
       return;
     }
-    if ((update.path || "") !== this.path ||
-      JSON.stringify(update.paths || []) !== JSON.stringify(this.paths)) {
+    const validPaths = update.pa === true
+      ? this.pathsAcked && update.paths === undefined && update.id === undefined
+      : JSON.stringify(update.paths || []) === JSON.stringify(this.paths);
+    if ((update.path || "") !== this.path || !validPaths) {
       this.onerror(new Error("velox: server did not acknowledge selective sync paths"));
       this.disconnect();
       return;
     }
 
+    this.pathsAcked = this.paths.length > 0;
     const owns = (key) => Object.prototype.hasOwnProperty.call(update, key);
     const hasBody = owns("body");
     const hasOps = owns("ops");
@@ -439,6 +458,7 @@ class Velox {
     this.retry();
   }
   connopen() {
+    this.pathsAcked = false; // EventSource can reopen the same instance
     this.statusCheck();
     this.pingin(); //treat initial connection as incoming ping
     this.pingout(); //send initial ping

@@ -18,8 +18,11 @@ This adds a native Go client to consume Velox sync endpoints. The client connect
 // Client connects to a Velox server and keeps a local struct in sync.
 type Client[T any] struct {
     // Configuration
-    URL        string
-    HTTPClient *http.Client  // Optional, for custom transports (e.g., testing)
+    URL           string
+    Path          string       // One subtree
+    Paths         []string     // Multiple paths, preserving their hierarchy
+    PathsFromType bool         // Derive paths from the local struct at Connect
+    HTTPClient    *http.Client // Optional, for custom transports (e.g., testing)
 
     // Retry settings
     Retry         bool          // Enable auto-reconnect (default: true)
@@ -36,6 +39,9 @@ type Client[T any] struct {
 // Constructor - data must be a pointer to a struct
 // If the struct implements sync.Locker, it will be locked during updates
 func NewClient[T any](url string, data *T) (*Client[T], error)
+
+// See the selective sync examples in the project README.
+func PathsOf(v any) []string
 
 // Methods
 func (c *Client[T]) Connect(ctx context.Context) error  // Blocking

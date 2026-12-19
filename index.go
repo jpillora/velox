@@ -14,6 +14,7 @@ var Sync = veloxgo.Sync
 var SyncHandler = veloxgo.SyncHandler
 var New = veloxgo.New
 var NewAny = veloxgo.NewAny
+var PathsOf = veloxgo.PathsOf
 
 func NewClient[T any](url string, data *T) (*Client[T], error) {
 	return veloxgo.NewClient(url, data)

@@ -189,6 +189,62 @@ async function testMultiplePathsProjection() {
   assert.strictEqual(writes[1].base, writes[0].root);
 }
 
+async function testCompactSelections() {
+  const grouped = '{"OpenAI.Codex.":["Profile","Models"],"":["items[1].name"]}';
+  const {paths, parts} = selective.decodePaths(grouped);
+  assert.deepStrictEqual(paths, ["OpenAI.Codex.Models", "OpenAI.Codex.Profile", "items[1].name"]);
+  for (const invalid of ["{}", "null", '{"a.":[]}', '{"a.":[null]}', '{"a.":[""]}', '{"a.":1}',
+    JSON.stringify({"a.": Array(129).fill("x")})]) {
+    assert.throws(() => selective.decodePaths(invalid));
+  }
+  assert.throws(() => selective.parsePath('["' + "é".repeat(511) + '"]'), /invalid/);
+  const state = createState({
+    OpenAI: {Codex: {Profile: "work", Models: {one: 1}, Secret: "private"}},
+    items: [{}, {name: null}], ignored: "skip"
+  }, {merkleLeafSize: 18});
+  let status;
+  const response = {status(code) {status = code; return {send() {}};}};
+  const request = {method: "GET", headers: {}, url: "/sync?" + "x".repeat(7168),
+    query: {paths: grouped, pa: "1", p: "3"}};
+  assert.strictEqual(await new Connection(state).setup(request, response), false);
+  assert.strictEqual(status, 414);
+  const projection = {key: "paths:" + JSON.stringify(paths), tree: selective.compile(parts), single: false};
+  const first = selective.projectionFor(state, projection);
+  assert.strictEqual(first, selective.projectionFor(state, projection));
+  assert.deepStrictEqual(JSON.parse(first.body), {
+    OpenAI: {Codex: {Profile: "work", Models: {one: 1}}}, items: [null, {name: null}]
+  });
+
+  const conn = new Connection(state);
+  conn.paths = paths;
+  conn.pathSets = parts;
+  conn.shortAck = true;
+  const writes = [];
+  conn.transport = {write: async data => writes.push(JSON.parse(data))};
+  await conn.push();
+  assert.deepStrictEqual(writes[0].paths, paths);
+  assert.strictEqual(writes[0].pa, undefined);
+  state.obj.ignored = "changed";
+  state.push();
+  state.push.flush();
+  await conn.push();
+  assert.notStrictEqual(first, selective.projectionFor(state, projection));
+  assert.deepStrictEqual(writes[1].ops, []);
+  assert.strictEqual(writes[1].pa, true);
+  assert.strictEqual(writes[1].paths, undefined);
+  state.obj.OpenAI.Codex.Profile = "new";
+  state.push();
+  state.push.flush();
+  await conn.push();
+  assert.strictEqual(writes[2].body.OpenAI.Codex.Profile, "new");
+  assert.strictEqual(writes[2].pa, true);
+  for (let i = 0; i < 100; i++) {
+    const key = "absent" + i;
+    selective.projectionFor(state, {key, tree: selective.compile([[key]]), single: true});
+  }
+  assert.strictEqual(state.projections.entries.size, 64);
+}
+
 (async () => {
   await testV3CurrentRequiresMatchingRoot();
   await testOnlyGETCanOpenSync();
@@ -199,6 +255,7 @@ async function testMultiplePathsProjection() {
   await testSelectiveProjection();
   testOptionalRootPrefix();
   await testMultiplePathsProjection();
+  await testCompactSelections();
   console.log("server protocol tests passed");
 })().catch(err => {
   console.error(err);

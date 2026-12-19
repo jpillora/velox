@@ -21,7 +21,7 @@ Real-time JS object synchronisation over SSE and WebSockets in Go and JavaScript
 - SSE [client-side poly-fill](https://github.com/remy/polyfills/blob/master/EventSource.js) to fallback to long-polling in older browsers (IE8+).
 - Generic `VMap` and `VSlice` containers with automatic locking and push-on-write
 - Go client (`velox.Client[T]`) for server-to-server sync
-- Selective sync of one JSON subtree for clients with limited memory
+- Selective sync of JSON subtrees or the fields declared by a Go client
 
 ### Quick Usage
 
@@ -127,9 +127,40 @@ Use either `Path` or `Paths`. An empty path list selects the whole document.
 that one subtree directly.
 Missing paths are omitted from the projection; if paths overlap, the parent
 selection includes its entire subtree. Array positions remain at their original
-indices, with `null` placeholders before selected entries. A multi-path request
-can include up to 32 paths, and array indices in those paths are limited to
-65535 to bound the size of sparse arrays.
+indices, with `null` placeholders before selected entries.
+
+A request can select **128 paths** of up to **1,024 UTF-8 bytes each**.
+Array indices in multi-path selections are limited to 65,535. The encoded
+request path and query together must fit in **7 KiB** (7,168 bytes), including
+existing query parameters and any resume tokens. Leave room for those tokens
+when choosing a selection. A proxy can impose a smaller limit.
+
+In Go, set `PathsFromType` to derive the selection from the local struct
+when `Connect` starts.
+
+```go
+var w struct {
+    OpenAI struct {
+        Codex struct {
+            Profile string
+            Models  map[string]string
+        }
+    }
+}
+client, err := velox.NewClient(url, &w)
+if err != nil { panic(err) }
+client.PathsFromType = true
+// Connect requests OpenAI.Codex.Profile and OpenAI.Codex.Models.
+```
+
+You can also set `client.Paths = velox.PathsOf(&w)` directly. The helper
+uses JSON field names, skips `json:"-"`, and follows nested structs and
+struct pointers even when nil. Maps, slices, arrays and fields with custom
+JSON or text decoders are selected whole. Recursive references are skipped.
+
+Use `PathsFromType` on its own. It rejects types with no selectable fields
+so an empty selection can't accidentally request the whole document.
+The same path count and URL limits apply.
 
 ### API
 
@@ -297,6 +328,25 @@ Root hashes are **server-internal and opaque**: clients store them and echo them
 back as `h`, and never recompute them. That keeps cross-language JSON
 canonicalisation out of the protocol, and means the Go and Node servers need not
 agree on a hash function.
+
+**Selective sync** uses v3. Both servers compile the requested paths into a
+prefix tree once per connection, then walk the selected branches of the
+published Merkle tree. Subscribers with identical selections share the result
+for the current state version. Each state caches up to 64 projections with a
+combined 8 MiB budget for keys and bodies. Larger results still sync.
+
+Clients send the `paths` query parameter as a JSON array for up to 32 paths
+when it fits. For larger selections or longer URLs they use the shorter of
+the array and a JSON object grouping suffixes under shared prefixes. For
+example, `{"OpenAI.Codex.":["Models","Profile"]}` expands to
+`["OpenAI.Codex.Models","OpenAI.Codex.Profile"]`. Upgrade servers before
+using grouped requests or more than 32 paths.
+
+Clients request short acknowledgements with `pa=1`. The first non-ping
+update on each connection echoes the full sorted, deduplicated list. Later
+updates can send `"pa":true` in its place, including empty updates for
+unrelated changes. Clients still accept a matching full list on every update,
+and servers keep sending it to clients that omit `pa=1`.
 
 **Resuming.** A client reconnects with `?p=3&id=…&v=…&h=…`. If the server still
 retains that tree it replies with operations spanning however many versions were

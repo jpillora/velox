@@ -144,10 +144,15 @@ type Client[T any] struct {
 	// An empty Path selects the whole document; a leading $. is optional.
 	// Set before Connect. The server must acknowledge it on every update.
 	Path string
-	// Paths selects several subtrees into a sparse document that preserves
-	// their original locations. An empty list selects the whole document.
+	// Paths selects up to 128 subtrees in their original locations. The
+	// encoded request path and query must fit in 7 KiB, including resume
+	// tokens. An empty list selects the whole document.
 	// Use either Path or Paths, not both; set before Connect.
 	Paths []string
+	// PathsFromType derives Paths from the local struct at Connect using
+	// PathsOf. It requires at least one leaf and cannot be combined with
+	// an explicit Path or Paths.
+	PathsFromType bool
 	// HTTPClient is the HTTP client to use (optional, useful for testing)
 	HTTPClient *http.Client
 
@@ -169,18 +174,20 @@ type Client[T any] struct {
 	MaxEventSize int
 
 	// internal state
-	mu        sync.Mutex
-	data      *T             // pointer to user's struct
-	locker    sync.Locker    // non-nil if data implements sync.Locker
-	stateMap  map[string]any // cached unmarshaled state for fast delta merge
-	id        string         // server-assigned state ID
-	version   int64          // current version
-	root      string         // opaque v3 resume token for the state we hold
-	connected bool
-	body      io.ReadCloser
-	dec       eventDecoder
-	cancel    context.CancelFunc
-	done      chan struct{}
+	mu           sync.Mutex
+	data         *T             // pointer to user's struct
+	orderedPaths []string       // canonical selection for this Connect, reused across retries
+	pathsAcked   bool           // full echo checked on this stream
+	locker       sync.Locker    // non-nil if data implements sync.Locker
+	stateMap     map[string]any // cached unmarshaled state for fast delta merge
+	id           string         // server-assigned state ID
+	version      int64          // current version
+	root         string         // opaque v3 resume token for the state we hold
+	connected    bool
+	body         io.ReadCloser
+	dec          eventDecoder
+	cancel       context.CancelFunc
+	done         chan struct{}
 }
 
 // NewClient creates a new Velox client that syncs to the given pointer.
@@ -245,10 +252,8 @@ func (c *Client[T]) Connected() bool {
 	return c.connected
 }
 
-// Connect starts the client connection. It blocks until the context is
-// cancelled or an unrecoverable error occurs. If Retry is true (default),
-// it will automatically reconnect on connection failures.
-func (c *Client[T]) Connect(ctx context.Context) error {
+// preparePaths validates the selection once before any connection attempts.
+func (c *Client[T]) preparePaths() error {
 	if c.Path != "" && len(c.Paths) > 0 {
 		return fmt.Errorf("velox: set Path or Paths, not both")
 	}
@@ -257,9 +262,25 @@ func (c *Client[T]) Connect(ctx context.Context) error {
 			return err
 		}
 	}
-	if _, _, err := parseSyncPaths(c.Paths); err != nil {
-		return err
+	paths := c.Paths
+	if c.PathsFromType {
+		if c.Path != "" || len(paths) != 0 {
+			return fmt.Errorf("velox: cannot combine PathsFromType with Path or Paths")
+		}
+		paths = PathsOf(c.data)
+		if len(paths) == 0 {
+			return fmt.Errorf("velox: PathsFromType requires a struct with at least one selectable field")
+		}
 	}
+	ordered, _, err := parseSyncPaths(paths)
+	c.orderedPaths = ordered
+	return err
+}
+
+// Connect starts the client connection. It blocks until the context is
+// cancelled or an unrecoverable error occurs. If Retry is true (default),
+// it will automatically reconnect on connection failures.
+func (c *Client[T]) Connect(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	c.mu.Lock()
@@ -267,6 +288,11 @@ func (c *Client[T]) Connect(ctx context.Context) error {
 		c.mu.Unlock()
 		cancel()
 		return fmt.Errorf("velox: client is already connecting")
+	}
+	if err := c.preparePaths(); err != nil {
+		c.mu.Unlock()
+		cancel()
+		return err
 	}
 	c.cancel = cancel
 	c.done = done
@@ -299,7 +325,7 @@ func (c *Client[T]) Connect(ctx context.Context) error {
 		if err == nil {
 			return nil // clean shutdown
 		}
-		if errors.Is(err, ErrSelectiveUnsupported) {
+		if errors.Is(err, ErrSelectiveUnsupported) || errors.Is(err, errSelectiveURL) {
 			return err
 		}
 
@@ -360,20 +386,7 @@ func (c *Client[T]) connectOnce(ctx context.Context) error {
 	q := u.Query()
 	q.Set("p", strconv.Itoa(ProtoVersion))
 	if c.Path != "" {
-		if _, err := parseSyncPath(c.Path); err != nil {
-			c.mu.Unlock()
-			return err
-		}
 		q.Set("path", c.Path)
-	}
-	if len(c.Paths) > 0 {
-		ordered, _, err := parseSyncPaths(c.Paths)
-		if err != nil {
-			c.mu.Unlock()
-			return err
-		}
-		encoded, _ := json.Marshal(ordered)
-		q.Set("paths", string(encoded))
 	}
 	if c.version > 0 {
 		q.Set("v", strconv.FormatInt(c.version, 10))
@@ -386,8 +399,19 @@ func (c *Client[T]) connectOnce(ctx context.Context) error {
 			q.Set("h", c.root)
 		}
 	}
+	if len(c.orderedPaths) > 0 {
+		q.Set("pa", "1")
+		q.Set("paths", "")
+		u.RawQuery = q.Encode()
+		q.Set("paths", encodeSyncPaths(c.orderedPaths, maxSelectiveURL-len(u.RequestURI())))
+	}
 	u.RawQuery = q.Encode()
+	selective := c.Path != "" || len(c.orderedPaths) > 0
+	c.pathsAcked = false
 	c.mu.Unlock()
+	if selective && len(u.RequestURI()) > maxSelectiveURL {
+		return errSelectiveURL
+	}
 
 	// Create request
 	req, err := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
@@ -410,6 +434,12 @@ func (c *Client[T]) connectOnce(ctx context.Context) error {
 	// Check response
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
+		if selective && (resp.StatusCode == http.StatusRequestURITooLong || resp.StatusCode == http.StatusRequestHeaderFieldsTooLarge) {
+			return fmt.Errorf("%w (HTTP %d)", errSelectiveURL, resp.StatusCode)
+		}
+		if selective && resp.StatusCode == http.StatusBadRequest {
+			return fmt.Errorf("%w: selection rejected (HTTP 400)", ErrSelectiveUnsupported)
+		}
 		return fmt.Errorf("unexpected status: %d", resp.StatusCode)
 	}
 	ct := resp.Header.Get("Content-Type")
@@ -514,12 +544,16 @@ func (c *Client[T]) readEvents(ctx context.Context) error {
 // make it believe the client was current forever.
 func (c *Client[T]) applyUpdate(update *Update) error {
 	c.mu.Lock()
-	requestedPaths, _, pathErr := parseSyncPaths(c.Paths)
-	if pathErr != nil || c.Path != update.Path || !slices.Equal(requestedPaths, update.Paths) {
+	validPaths := slices.Equal(c.orderedPaths, update.Paths)
+	if update.PathsAck {
+		validPaths = c.pathsAcked && len(c.orderedPaths) != 0 && update.Paths == nil && update.ID == ""
+	}
+	if c.Path != update.Path || !validPaths {
 		c.clearResumeLocked()
 		c.mu.Unlock()
 		return fmt.Errorf("%w: %q", ErrSelectiveUnsupported, c.Path)
 	}
+	c.pathsAcked = len(c.orderedPaths) != 0
 	if update.Version <= 0 {
 		c.clearResumeLocked()
 		c.mu.Unlock()
@@ -578,7 +612,7 @@ func (c *Client[T]) applyUpdate(update *Update) error {
 
 	var newState json.RawMessage
 	switch {
-	case c.Path != "" || len(c.Paths) > 0:
+	case c.Path != "" || len(c.orderedPaths) > 0:
 		// Selective streams only contain snapshots of the chosen subtree and
 		// empty operation lists for version advances outside it. There is no
 		// full-document map to retain or patch.
@@ -746,6 +780,7 @@ func isNoopForHeldRoot(update *Update, heldRoot string) bool {
 // be indistinguishable from a fresh client so an older v2 peer sends a full
 // snapshot instead of deciding its version is current.
 func (c *Client[T]) clearResumeLocked() {
+	c.pathsAcked = false
 	c.stateMap = nil
 	c.id = ""
 	c.version = 0

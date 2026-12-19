@@ -619,8 +619,8 @@ function deriveArraySpans(prevSpans, buf, a, b, win) {
   return {spans, pairing, specIndex};
 }
 
-//encodeNode reconstructs a subtree's encoded form from leaf raws. It is only
-//called to emit a subtree as an operation value, bounded by the patch size.
+//encodeNode reconstructs a subtree's encoded form from leaf raws. Used for
+//operation values and selected subtrees.
 function encodeNode(n) {
   if (n.kind === LEAF) return n.raw;
   if (n.kind === ARRAY) {
@@ -846,4 +846,4 @@ function diffOps(a, b, arrayOps) {
   return ops;
 }
 
-module.exports = {buildRoot, diff, diffOps, serializeOps, mergePatchFromOps, LEAF, OBJECT, ARRAY};
+module.exports = {buildRoot, valueOf, diff, diffOps, serializeOps, mergePatchFromOps, LEAF, OBJECT, ARRAY};

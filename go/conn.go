@@ -41,11 +41,12 @@ type conn struct {
 	// baseHash is the opaque root the client currently holds. It survives a
 	// reconnect because the client sends it back as the "h" query parameter,
 	// which is what turns a page reload into a patch instead of a snapshot.
-	baseHash  string
-	path      string
-	pathParts []any
-	paths     []string
-	pathSets  [][]any
+	baseHash     string
+	path         string
+	paths        []string
+	selection    pathTree
+	selectionKey string
+	shortAck     bool
 }
 
 func newConn(id int64, addr string, state *State, version int64, proto int, baseHash string) *conn {
@@ -58,6 +59,14 @@ func newConn(id int64, addr string, state *State, version int64, proto int, base
 		proto:       proto,
 		baseHash:    baseHash,
 	}
+}
+
+func (c *conn) setPaths(paths []string, parts [][]any, shortAck bool) {
+	c.paths = paths
+	c.selection = compilePaths(parts)
+	encoded, _ := json.Marshal(paths)
+	c.selectionKey = "paths:" + string(encoded)
+	c.shortAck = shortAck
 }
 
 // ID of this connection
@@ -182,27 +191,19 @@ func (c *conn) Push() {
 	current := c.Version() == d.version
 	var selected json.RawMessage
 	selectedRoot := ""
-	if c.path != "" || len(c.paths) > 0 {
-		var err error
-		selectionKey := c.path
-		if len(c.paths) > 0 {
-			selected, err = projectSyncBody(d.bytes, c.pathSets)
-			encodedPaths, _ := json.Marshal(c.paths)
-			selectionKey = "paths:" + string(encodedPaths)
-		} else {
-			selected, err = selectSyncBody(d.bytes, c.pathParts)
-		}
-		if err != nil {
+	if c.selection != nil {
+		p := c.state.projectionFor(c.selectionKey, c.selection, c.path != "")
+		if p.err != nil {
 			d.mut.RUnlock()
-			log.Printf("velox: selective sync failed: %s", err)
+			log.Printf("velox: selective sync failed: %s", p.err)
 			c.Close()
 			return
 		}
-		selectedRoot = selectiveRoot(selectionKey, selected)
+		selected, selectedRoot = p.body, p.root
 	}
 	if c.proto >= 3 {
 		root := d.rootHash
-		if c.path != "" || len(c.paths) > 0 {
+		if c.selection != nil {
 			root = selectedRoot
 		}
 		current = current && c.baseHash == root
@@ -215,9 +216,13 @@ func (c *conn) Push() {
 		return
 	}
 	update := &Update{Version: d.version}
-	if c.path != "" || len(c.paths) > 0 {
+	if c.selection != nil {
 		update.Path = c.path
-		update.Paths = c.paths
+		if c.shortAck && atomic.LoadUint32(&c.first) != 0 {
+			update.PathsAck = true
+		} else {
+			update.Paths = c.paths
+		}
 		update.Root = selectedRoot
 		if c.baseHash == selectedRoot && string(selected) != "null" {
 			update.Base = c.baseHash
@@ -234,7 +239,7 @@ func (c *conn) Push() {
 		}
 	}
 	//choose optimal update (send the smallest)
-	if c.path != "" || len(c.paths) > 0 {
+	if c.selection != nil {
 		// A selective connection only sends the selected object. Its root is
 		// scoped to the path, so full-document operations cannot apply to it.
 	} else if c.proto >= 3 {

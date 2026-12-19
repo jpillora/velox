@@ -318,5 +318,30 @@ v3.disconnect();
   console.log("  ok   syncs multiple paths as a sparse document");
 }
 
+// The server must echo the exact selection once per stream. Short replies
+// can then advance the version or replace the snapshot.
+{
+  const local = {};
+  const prefix = "OpenAI.Codex." + "x".repeat(80) + ".";
+  const names = Array.from({length: 128}, (_, i) => "item" + String(i).padStart(3, "0"));
+  const paths = names.map(name => prefix + name);
+  const client = velox.sse(URL, local, {paths, retry: false});
+  const query = new global.URL(FakeEventSource.last.url).searchParams;
+  assert.strictEqual(query.get("pa"), "1");
+  assert.deepStrictEqual(JSON.parse(query.get("paths")), {[prefix]: names});
+  deliver({version: 1, id: "state", root: "a", paths, body: {value: 1}});
+  deliver({version: 2, pa: true, root: "a", base: "a", ops: []});
+  assert.strictEqual(client.version, 2);
+  deliver({version: 3, pa: true, root: "b", body: {value: 2}});
+  assert.strictEqual(local.value, 2);
+  client.retry();
+  deliver({version: 4, pa: true, root: "c", body: {value: 3}});
+  assert.strictEqual(client.retrying, false);
+  assert.strictEqual(local.value, 2);
+  assert.throws(() => velox.sse(URL, {}, {paths: paths.concat("extra")}), /paths/);
+  assert.throws(() => velox.sse(URL + "?token=" + "x".repeat(7168), {}, {paths: ["a"]}), /7168/);
+  console.log("  ok   groups long selections and checks acknowledgements on every connection");
+}
+
 console.log("\nall client cases passed");
 process.exit(0);

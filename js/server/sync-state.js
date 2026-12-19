@@ -100,6 +100,7 @@ class SyncState {
     this.delta = null;
     this.recordVersion(stats.created);
     this.patchCache.clear();
+    this.projections = null;
     this.json = json;
     //push to all subscribers
     for (let i = 0; i < this.subscribers.length; i++) {
