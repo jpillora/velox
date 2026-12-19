@@ -102,11 +102,15 @@ async function testFailedWriteDoesNotWedgeConnection() {
 
 async function testSSEWriteErrorsPropagate() {
   const response = new Writable({write(_chunk, _encoding, callback) { callback(); }});
+  const headers = {};
+  response.setHeader = (name, value) => { headers[name] = value; };
   const request = {
     socket: {setKeepAlive() {}, setNoDelay() {}, setTimeout() {}},
     connection: {end() {}}
   };
   const transport = new EventSourceTransport(request, response);
+  assert.strictEqual(headers["Transfer-Encoding"], undefined);
+  assert.match(headers["Content-Type"], /^text\/event-stream/);
   transport.s = {write: (_event, callback) => callback(new Error("destroyed stream"))};
   await assert.rejects(transport.write({value: 1}), /destroyed stream/);
 }

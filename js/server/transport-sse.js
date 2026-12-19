@@ -1,3 +1,4 @@
+const {Readable} = require("stream");
 const SseStream = require("ssestream").default;
 const throttle = require("lodash/throttle");
 
@@ -10,7 +11,12 @@ module.exports = class EventSourceTransport {
     this.s = new SseStream(req);
     this.req = req;
     this.res = res;
-    this.s.pipe(this.res);
+    // ssestream's pipe override forces Transfer-Encoding: identity, which
+    // Go HTTP clients reject. Leave framing to the HTTP server.
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache");
+    res.write(":ok\n\n");
+    Readable.prototype.pipe.call(this.s, res);
     this.res.on("close", this.cleanup.bind(this));
     this.res.on("end", this.cleanup.bind(this));
     this.waiter = new Promise(waited => (this.waited = waited));
@@ -44,7 +50,7 @@ module.exports = class EventSourceTransport {
             return;
           }
           //written!
-          if (this.res.get("Content-Encoding")) {
+          if (this.res.getHeader("Content-Encoding")) {
             this.flush();
           }
           resolve();

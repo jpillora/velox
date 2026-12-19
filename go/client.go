@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -95,7 +96,14 @@ func (d *boundedSSEDecoder) Decode(event *eventsource.Event) error {
 			line = line[:len(line)-1]
 		}
 		if len(line) == 0 {
-			return nil
+			if hasData {
+				return nil
+			}
+			// A comment-only SSE block (including Node's opening :ok) is a
+			// keepalive and has no JSON event to deliver.
+			total = 0
+			*event = eventsource.Event{}
+			continue
 		}
 		if line[0] == ':' {
 			continue
@@ -404,7 +412,8 @@ func (c *Client[T]) connectOnce(ctx context.Context) error {
 		resp.Body.Close()
 		return fmt.Errorf("unexpected status: %d", resp.StatusCode)
 	}
-	if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
+	ct := resp.Header.Get("Content-Type")
+	if mediaType, _, err := mime.ParseMediaType(ct); err != nil || mediaType != "text/event-stream" {
 		resp.Body.Close()
 		return fmt.Errorf("unexpected content-type: %s", ct)
 	}
