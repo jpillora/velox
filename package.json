@@ -1,8 +1,15 @@
 {
   "name": "veloxjs",
-  "version": "0.3.3",
+  "version": "0.13.1",
   "description": "Real-time object synchronisation over SSE",
   "main": "index.js",
+  "files": [
+    "index.js",
+    "js/README.md",
+    "js/build/bundle.js",
+    "js/client",
+    "js/server"
+  ],
   "directories": {
     "example": "example"
   },
@@ -21,14 +28,14 @@
   },
   "devDependencies": {
     "esbuild": "^0.25.3",
-    "event-source-polyfill": "0.0.9",
-    "json-merge-patch": "^1.0.2"
+    "event-source-polyfill": "0.0.9"
   },
   "dependencies": {
     "backo": "^1.1.0",
     "compression": "^1.7.4",
     "eventsource": "^1.0.7",
     "fast-json-patch": "^3.1.1",
+    "json-merge-patch": "^1.0.2",
     "lodash": "^4.17.15",
     "ssestream": "^1.0.1",
     "url-parse": "^1.4.7",
