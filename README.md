@@ -269,6 +269,8 @@ each update.
 | `Batch(func(*[]V))` | |
 | `Clear()` | |
 
+The original container design and migration plan is available in the [VMap and VSlice design notes](https://github.com/jpillora/velox/blob/master/docs/VMAPSLICE.md).
+
 ### Protocol
 
 velox speaks two protocols and negotiates between them, so old and new
